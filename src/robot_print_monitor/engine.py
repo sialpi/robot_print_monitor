@@ -29,6 +29,8 @@ class PrintMonitorEngine:
         self.last_alert_save = 0.0
         self.last_periodic_save = 0.0
         self.frame_counter = 0
+        self._state = "OK"
+        self._state_hold_counter = 0
         Path(cfg.alert_frames_dir).mkdir(parents=True, exist_ok=True)
         Path(cfg.log_path).parent.mkdir(parents=True, exist_ok=True)
         Path(cfg.history_csv_path).parent.mkdir(parents=True, exist_ok=True)
@@ -41,6 +43,8 @@ class PrintMonitorEngine:
         for k in self.alert_counters:
             self.alert_counters[k] = 0
         self.frame_counter = 0
+        self._state = "OK"
+        self._state_hold_counter = 0
 
     def analyze(self, frame_bgr: np.ndarray) -> Tuple[DetectionResult, np.ndarray]:
         self.frame_counter += 1
@@ -116,8 +120,43 @@ class PrintMonitorEngine:
         k = max(3, int(self.cfg.head_ignore_dilate))
         if k % 2 == 0:
             k += 1
+        ignored = self._ignored_scene_mask(motion_mask.shape, yolo_out)
+        out = cv2.bitwise_or(out, ignored)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         return cv2.dilate(out, kernel, iterations=1)
+
+    def _ignored_scene_mask(self, shape, yolo_out: YoloOutput) -> np.ndarray:
+        """Mask people and common workshop objects so they do not become fake defects.
+
+        With normal COCO YOLO models this catches person/car/chair/etc. With a
+        fine-tuned model it also catches classes containing robot_arm/head/nozzle.
+        The mask is used as an occlusion/ignore layer, not as a defect.
+        """
+        out = np.zeros(shape, dtype=np.uint8)
+        if not self.cfg.ignore_person_and_common_objects:
+            return out
+        ignored_exact = {
+            "person", "bicycle", "car", "motorcycle", "bus", "truck", "forklift",
+            "chair", "bench", "backpack", "handbag", "suitcase", "bottle", "cup",
+            "laptop", "keyboard", "mouse", "cell phone", "tv", "monitor",
+        }
+        ignored_keywords = ["person", "human", "worker", "operator", "robot_arm", "arm", "head", "nozzle", "extruder", "toolhead"]
+        for label, boxes in yolo_out.boxes.items():
+            is_ignored = label in ignored_exact or any(k in label for k in ignored_keywords)
+            if not is_ignored:
+                continue
+            for x1, y1, x2, y2, conf, _ in boxes:
+                cv2.rectangle(out, (x1, y1), (x2, y2), 255, -1)
+        for label, mask in yolo_out.masks.items():
+            is_ignored = label in ignored_exact or any(k in label for k in ignored_keywords)
+            if is_ignored:
+                out = cv2.bitwise_or(out, mask)
+        k = max(1, int(self.cfg.object_ignore_dilate))
+        if k > 1:
+            if k % 2 == 0:
+                k += 1
+            out = cv2.dilate(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)), iterations=1)
+        return out
 
     def _estimate_print_mask(self, gray: np.ndarray, head_mask: np.ndarray, yolo_out: YoloOutput) -> np.ndarray:
         # If segmentation model gives printed_part/object mask, use it as a strong prior.
@@ -275,36 +314,53 @@ class PrintMonitorEngine:
 
     def _status_from_scores(self, res: DetectionResult) -> Tuple[str, str]:
         checks = [
-            ("spaghettificazione", res.spaghetti, self.cfg.spaghetti_threshold),
-            ("distacco dal piano", res.detachment, self.cfg.detachment_threshold),
-            ("vuoti/mancanza materiale", res.voids, self.cfg.void_threshold),
-            ("collisione testina", res.collision, self.cfg.collision_threshold),
-            ("righe/layer shift", res.stripes, self.cfg.stripes_threshold),
-            ("vibrazioni", res.vibration, self.cfg.vibration_threshold),
+            ("spaghettificazione", res.spaghetti, self.cfg.spaghetti_threshold, "spaghetti"),
+            ("distacco dal piano", res.detachment, self.cfg.detachment_threshold, "detachment"),
+            ("vuoti/mancanza materiale", res.voids, self.cfg.void_threshold, "voids"),
+            ("collisione testina", res.collision, self.cfg.collision_threshold, "collision"),
+            ("righe/layer shift", res.stripes, self.cfg.stripes_threshold, "stripes"),
+            ("vibrazioni", res.vibration, self.cfg.vibration_threshold, "vibration"),
         ]
         active = []
-        for key, score, th in checks:
-            counter_key = key.split()[0].replace("/", "")
-            # Map readable names to internal counters.
-            if "spag" in key: ck = "spaghetti"
-            elif "distacco" in key: ck = "detachment"
-            elif "vuoti" in key: ck = "voids"
-            elif "collisione" in key: ck = "collision"
-            elif "righe" in key: ck = "stripes"
-            else: ck = "vibration"
+        for label, score, th, ck in checks:
             if score >= th:
                 self.alert_counters[ck] += 1
             else:
                 self.alert_counters[ck] = 0
             if self.alert_counters[ck] >= self.cfg.consecutive_frames_to_alert:
-                active.append(f"{key} {score:.2f}")
+                active.append(f"{label} {score:.2f}")
+
+        raw = "OK"
+        msg = "Stampa apparentemente regolare"
         if active or res.global_risk >= self.cfg.global_alert_threshold:
-            if not active:
-                active = [f"rischio globale {res.global_risk:.2f}"]
-            return "ALERT", "; ".join(active)
-        if res.global_risk > 0.45:
-            return "WARNING", "Anomalia debole: osservare la stampa"
-        return "OK", "Stampa apparentemente regolare"
+            raw = "ALERT"
+            msg = "; ".join(active) if active else f"rischio globale {res.global_risk:.2f}"
+        elif res.global_risk >= self.cfg.global_warning_threshold:
+            raw = "WARNING"
+            msg = "Anomalia debole: osservare la stampa"
+
+        # Hysteresis: state escalates immediately, but de-escalates only after
+        # several stable frames. This prevents flickering UI and repeated alarms.
+        priority = {"OK": 0, "WARNING": 1, "ALERT": 2}
+        if priority[raw] > priority[self._state]:
+            self._state = raw
+            self._state_hold_counter = 0
+        elif priority[raw] < priority[self._state]:
+            self._state_hold_counter += 1
+            needed = self.cfg.alert_exit_frames if self._state == "ALERT" else self.cfg.ok_exit_frames
+            if self._state == "OK":
+                needed = self.cfg.warning_enter_frames
+            if self._state_hold_counter >= max(1, needed):
+                self._state = raw
+                self._state_hold_counter = 0
+        else:
+            self._state_hold_counter = 0
+
+        if self._state == "ALERT" and raw != "ALERT":
+            return "ALERT", "Alert in isteresi: verificare prima di riprendere"
+        if self._state == "WARNING" and raw == "OK":
+            return "WARNING", "Warning in isteresi: segnale in stabilizzazione"
+        return self._state, msg
 
     def _draw_overlay(self, vis, roi_rect, part_mask, stable_mask, head_mask, res: DetectionResult, yolo_out: YoloOutput) -> None:
         x, y, rw, rh = roi_rect
@@ -313,33 +369,47 @@ class PrintMonitorEngine:
             yy = y + self.cfg.bed_y
             cv2.line(vis, (x, yy), (x + rw, yy), (0, 255, 255), 2)
 
-        overlay = vis[y:y + rh, x:x + rw].copy()
-        overlay[stable_mask > 0] = (overlay[stable_mask > 0] * 0.65 + np.array([0, 80, 0]) * 0.35).astype(np.uint8)
-        overlay[part_mask > 0] = (overlay[part_mask > 0] * 0.60 + np.array([80, 160, 80]) * 0.40).astype(np.uint8)
-        overlay[head_mask > 0] = (overlay[head_mask > 0] * 0.50 + np.array([0, 120, 255]) * 0.50).astype(np.uint8)
-        vis[y:y + rh, x:x + rw] = overlay
+        if self.cfg.show_overlay:
+            roi_view = vis[y:y + rh, x:x + rw]
+            overlay = roi_view.copy()
+            a = clamp01(float(self.cfg.overlay_alpha))
+            overlay[stable_mask > 0] = (overlay[stable_mask > 0] * (1.0 - a) + np.array([0, 80, 0]) * a).astype(np.uint8)
+            overlay[part_mask > 0] = (overlay[part_mask > 0] * (1.0 - a) + np.array([80, 160, 80]) * a).astype(np.uint8)
+            overlay[head_mask > 0] = (overlay[head_mask > 0] * (1.0 - a) + np.array([0, 120, 255]) * a).astype(np.uint8)
+            vis[y:y + rh, x:x + rw] = overlay
 
         for label, boxes in yolo_out.boxes.items():
             for x1, y1, x2, y2, conf, _ in boxes:
-                cv2.rectangle(vis, (x + x1, y + y1), (x + x2, y + y2), (255, 180, 0), 2)
+                color = (255, 180, 0)
+                if "person" in label or "worker" in label or "operator" in label:
+                    color = (180, 180, 180)
+                if "arm" in label or "head" in label or "nozzle" in label or "extruder" in label:
+                    color = (0, 180, 255)
+                cv2.rectangle(vis, (x + x1, y + y1), (x + x2, y + y2), color, 2)
                 cv2.putText(vis, f"{label} {conf:.2f}", (x + x1, max(18, y + y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
-        panel_w = min(520, max(260, vis.shape[1] - 16))
-        panel_x = max(8, vis.shape[1] - panel_w - 8)
-        text_x = panel_x + 8
-        color = (40, 180, 40) if res.status == "OK" else (40, 180, 230) if res.status == "WARNING" else (40, 40, 230)
-        cv2.rectangle(vis, (panel_x, 8), (panel_x + panel_w, 68), (0, 0, 0), -1)
-        cv2.putText(vis, f"{res.status}: {res.message[:70]}", (text_x, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2)
-        cv2.putText(vis, f"risk={res.global_risk:.2f} yolo={'yes' if res.yolo_used else 'no'}", (text_x, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
+        if not self.cfg.show_hud:
+            return
 
+        color = (40, 180, 40) if res.status == "OK" else (40, 180, 230) if res.status == "WARNING" else (40, 40, 230)
+        hud = vis.copy()
+        if self.cfg.compact_hud:
+            x0, y0, ww, hh = 10, 10, 330, 185
+        else:
+            x0, y0, ww, hh = 10, 10, 520, 238
+        cv2.rectangle(hud, (x0, y0), (x0 + ww, y0 + hh), (0, 0, 0), -1)
+        vis[:] = cv2.addWeighted(hud, 0.55, vis, 0.45, 0)
+        cv2.putText(vis, f"{res.status}  risk={res.global_risk:.2f}", (x0 + 10, y0 + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+        cv2.putText(vis, f"YOLO {'ON' if res.yolo_used else 'OFF'}", (x0 + 10, y0 + 52), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 230, 230), 1)
+        cv2.putText(vis, res.message[:55], (x0 + 10, y0 + 76), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 230, 230), 1)
         scores = [
-            ("spaghetti", res.spaghetti), ("detach", res.detachment), ("void", res.voids),
-            ("collision", res.collision), ("stripes", res.stripes), ("vibration", res.vibration),
+            ("spag", res.spaghetti), ("det", res.detachment), ("void", res.voids),
+            ("coll", res.collision), ("line", res.stripes), ("vib", res.vibration),
         ]
-        yy = 92
+        yy = y0 + 104
         for name, score in scores:
-            self._draw_score_bar(vis, name, score, text_x, yy)
-            yy += 25
+            self._draw_score_bar(vis, name, score, x0 + 10, yy)
+            yy += 18 if self.cfg.compact_hud else 25
 
     def _draw_score_bar(self, frame, name: str, score: float, x: int, y: int) -> None:
         score = clamp01(score)

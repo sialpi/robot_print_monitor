@@ -1,3 +1,0 @@
-[console_scripts]
-robot-print-monitor = robot_print_monitor.app:main
-robot-print-validate = robot_print_monitor.validate:main
