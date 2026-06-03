@@ -1,0 +1,14 @@
+path: dataset_example
+train: images/train
+val: images/val
+
+names:
+  0: spaghetti
+  1: detached_part
+  2: void
+  3: head_collision
+  4: bad_lines
+  5: vibration_artifact
+  6: print_head
+  7: robot_arm
+  8: printed_part

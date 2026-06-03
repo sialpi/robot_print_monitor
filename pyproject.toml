@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robot-print-monitor"
+version = "0.2.0"
+description = "Lightweight AI-assisted monitoring for large-format robotic 3D printing"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Alessandro Scialpi" }]
+dependencies = [
+    "opencv-python>=4.8",
+    "numpy>=1.24",
+    "PySide6>=6.6",
+]
+
+[project.optional-dependencies]
+yolo = ["ultralytics>=8.3", "torch", "torchvision", "requests>=2.31", "paho-mqtt>=2.0"]
+dev = ["ruff>=0.5"]
+
+[project.scripts]
+robot-print-monitor = "robot_print_monitor.app:main"
+robot-print-validate = "robot_print_monitor.validate:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
